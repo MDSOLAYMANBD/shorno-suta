@@ -91,7 +91,8 @@ export function useMarketingScripts() {
       if (!accounts.length || document.getElementById('google-ads-gtag')) return;
       window.dataLayer = window.dataLayer || [];
       if (!window.gtag) {
-        window.gtag = function (...args: any[]) { window.dataLayer.push(args); };
+        // eslint-disable-next-line prefer-rest-params
+        window.gtag = function () { window.dataLayer.push(arguments); }; // not an array: Google ignores those
       }
       window.gtag('js', new Date());
       accounts.forEach(acc => window.gtag('config', `AW-${acc.id}`));

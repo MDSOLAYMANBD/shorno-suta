@@ -1,7 +1,7 @@
 import { useState, useEffect, useRef, useMemo } from 'react';
 import { useParams, Link, useSearchParams } from 'react-router-dom';
 import Layout from '@/components/layout/Layout';
-import ProductCard from '@/components/product/ProductCard';
+import ProductCard, { resolveCardSalePrice } from '@/components/product/ProductCard';
 import { useProducts, useProductSalesCounts, useProductViewCounts, useProductSalesCountsByColor, useProductViewCountsByColor, useCategoryPreviewImages, resolveTileImages } from '@/hooks/useProducts';
 import { useCategories, getCategoryTree } from '@/hooks/useCategories';
 import { cn } from '@/lib/utils';
@@ -197,7 +197,7 @@ export default function Shop({ collectionIds, collectionTitle }: ShopProps = {})
     if (filtered.length > 0 && !viewListFired.current) {
       viewListFired.current = true;
       trackViewItemList(
-        filtered.map((p: any) => ({ id: p.id, name: p.name, name_bn: p.name_bn, price: p.price, category: category || '' })),
+        filtered.map((p: any) => ({ id: p.id, name: p.name, name_bn: p.name_bn, price: resolveCardSalePrice(p.price, p.original_price, p.variant_images) || p.price, category: category || '' })),
         category ? `Category: ${category}` : 'Shop'
       );
     }

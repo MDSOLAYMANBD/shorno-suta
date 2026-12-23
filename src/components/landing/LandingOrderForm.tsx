@@ -220,7 +220,7 @@ export default function LandingOrderForm({
       const p = defaultProduct;
       const { price } = getProductPricing(p);
       trackViewItem({ id: p.id, name: p.name, name_bn: p.name_bn, price });
-      trackMetaViewContent(p);
+      trackMetaViewContent({ ...p, price });
       trackBeginCheckout([{ id: p.id, name: p.name, price, quantity: 1 }], price);
       trackMetaInitiateCheckout([{ id: p.id, quantity: 1 }], price);
     }

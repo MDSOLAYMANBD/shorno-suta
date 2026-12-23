@@ -42,9 +42,10 @@ function ensureGtagStub() {
   if (typeof window === "undefined") return;
   window.dataLayer = window.dataLayer || [];
   if (!window.gtag) {
-    window.gtag = function (...args: any[]) {
-      // Push arguments as-is so the real gtag.js picks them up later.
-      window.dataLayer!.push(args);
+    window.gtag = function () {
+      // Google's tags read only an `arguments` object as a command; a plain array is ignored.
+      // eslint-disable-next-line prefer-rest-params
+      window.dataLayer!.push(arguments);
     };
   }
 }

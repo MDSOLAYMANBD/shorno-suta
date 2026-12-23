@@ -49,7 +49,7 @@ const formatCompact = (n: number): string => {
   return (n / 1_000_000).toFixed(1).replace(/\.0$/, '') + 'M';
 };
 
-const resolveCardSalePrice = (price: number, originalPrice?: number | null, variantImages?: any): number | null => {
+export const resolveCardSalePrice = (price: number, originalPrice?: number | null, variantImages?: any): number | null => {
   const productSale = Number(originalPrice || 0);
   if (!(productSale > 0 && productSale < price)) return null;
 
@@ -149,7 +149,7 @@ const ProductCard = memo(function ProductCard({ slug, name, name_bn, price, orig
   return (
     <>
       <div className="group relative rounded-xl bg-card shadow-sm ring-1 ring-border/60 hover:ring-primary/30 hover:shadow-[0_8px_24px_-8px_hsl(var(--primary)/0.25)] hover:-translate-y-1 transition-all duration-300 overflow-hidden">
-        <Link to={linkColor ? `/product/${slug}?c=${colorSlug(linkColor)}` : `/product/${slug}`} className="block" onClick={() => trackSelectItem({ id, name, name_bn, price }, 'Shop')}>
+        <Link to={linkColor ? `/product/${slug}?c=${colorSlug(linkColor)}` : `/product/${slug}`} className="block" onClick={() => trackSelectItem({ id, name, name_bn, price: displayPrice }, 'Shop')}>
           <div className="relative aspect-[3/4] bg-muted overflow-hidden">
             {/* Subtle top gradient sheen */}
             <div className="absolute inset-x-0 top-0 h-1/3 bg-gradient-to-b from-black/5 to-transparent pointer-events-none z-[2]" />
