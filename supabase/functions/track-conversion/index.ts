@@ -1,15 +1,22 @@
 // track-conversion — server-side dispatcher for a single order/stage across
 // Meta CAPI, GA4 Measurement Protocol, and Google Ads (offline conversions).
 //
-// Called by `place-order` (stage=purchase) and later by order-status flows
-// (stage=confirmed|shipped|delivered|cancelled|returned).
+// Called by `place-order` (stage=purchase: the order is placed) and by the admin's order page
+// when an order's status changes (AdminOrders.tsx: a signed-in staff member; the step is then
+// the order's own status). The service key, the internal secret or a staff member may call.
+//
+// Meta counts a website order as a Purchase only once the shop confirms it: a placed order is
+// "OrderPlaced"; confirmed (or later shipped / delivered, whichever comes first) sends "Purchase"
+// once; every status also goes as its own event (OrderConfirmed, OrderCancelled …). A paid
+// order is confirmed at once. Orders the staff made are not the website's: their own events only.
 //
 // Storage contract: every attempt is upserted into `conversions_sent` with
 // hashed-only PII in `request_payload` (see `redactForLog`). Raw PII never
 // touches the DB.
 
-import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
 
+import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
+import { fromWebsite as isWebsiteOrder, liveTestCode, metaOrderEvents, metaPhone, metaUserData, stageOfStatus } from "../_shared/metaMatch.ts";
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
   "Access-Control-Allow-Headers":
@@ -27,8 +34,10 @@ async function sha256Hex(s: string): Promise<string> {
     .join("");
 }
 
-function normPhone(p: string): string {
-  return (p || "").replace(/[^0-9]/g, "").replace(/^0/, "88");
+// E.164 with the plus (+8801712345678), as Google hashes a phone; Meta's form has no plus.
+function e164(p: string): string {
+  const digits = metaPhone(p);
+  return digits ? `+${digits}` : "";
 }
 
 // Multiple Google Ads accounts can run ads for the same site at once.
@@ -71,9 +80,12 @@ function redactForLog(payload: any): any {
 }
 
 async function loadSettings(supabase: any, keys: string[]) {
-  const { data } = await supabase.from("store_settings").select("key,value").in("key", keys);
+  const { data } = await supabase.from("store_settings").select("key,value,updated_at").in("key", keys);
   const map: Record<string, string> = {};
-  for (const r of data || []) map[r.key] = r.value ?? "";
+  for (const r of data || []) {
+    map[r.key] = r.value ?? "";
+    map[`${r.key}@`] = r.updated_at ?? "";
+  }
   return map;
 }
 
@@ -137,6 +149,7 @@ async function sendMetaCapi(cfg: {
   testEventCode?: string;
   eventName: string;
   eventId: string;
+  actionSource: "website" | "system_generated";
   eventSourceUrl?: string;
   raw: { em?: string; ph?: string; fn?: string; ln?: string };
   clientIp?: string;
@@ -145,21 +158,20 @@ async function sendMetaCapi(cfg: {
   fbc?: string;
   customData: any;
 }): Promise<{ result: ChannelResult; payloadForLog: any }> {
-  const user_data: Record<string, any> = {};
-  if (cfg.raw.em) user_data.em = [await sha256Hex(cfg.raw.em)];
-  if (cfg.raw.ph) user_data.ph = [await sha256Hex(normPhone(cfg.raw.ph))];
-  if (cfg.raw.fn) user_data.fn = [await sha256Hex(cfg.raw.fn)];
-  if (cfg.raw.ln) user_data.ln = [await sha256Hex(cfg.raw.ln)];
-  if (cfg.clientIp) user_data.client_ip_address = cfg.clientIp;
-  if (cfg.userAgent) user_data.client_user_agent = cfg.userAgent;
-  if (cfg.fbp) user_data.fbp = cfg.fbp;
-  if (cfg.fbc) user_data.fbc = cfg.fbc;
+  // the same buyer gives the same values as the shop page's events (_shared/metaMatch.ts)
+  const user_data = await metaUserData({
+    ...cfg.raw,
+    client_ip: cfg.clientIp,
+    client_user_agent: cfg.userAgent,
+    fbp: cfg.fbp,
+    fbc: cfg.fbc,
+  });
 
   const eventPayload: any = {
     event_name: cfg.eventName,
     event_time: Math.floor(Date.now() / 1000),
     event_id: cfg.eventId,
-    action_source: "website",
+    action_source: cfg.actionSource,
     user_data,
     custom_data: cfg.customData,
   };
@@ -253,7 +265,7 @@ async function sendGoogleAds(cfg: {
   wbraid?: string;
 }): Promise<{ result: ChannelResult; payloadForLog: any }> {
   const hashed_email = cfg.raw.em ? await sha256Hex(cfg.raw.em) : undefined;
-  const hashed_phone = cfg.raw.ph ? await sha256Hex(normPhone(cfg.raw.ph)) : undefined;
+  const hashed_phone = cfg.raw.ph && e164(cfg.raw.ph) ? await sha256Hex(e164(cfg.raw.ph)) : undefined;
 
   const payload = {
     conversion_action: `AW-${cfg.conversionId}/${cfg.conversionLabel}`,
@@ -297,10 +309,37 @@ async function sendGoogleAds(cfg: {
 Deno.serve(async (req) => {
   if (req.method === "OPTIONS") return new Response(null, { headers: corsHeaders });
 
+  // Who may call: place-order (service key), the database (internal secret; open in the router
+  // for that call, which has no JWT), or a signed-in staff member's admin page (shops whose
+  // database does not send it); for the staff, the step is the order's own status.
+  const internal = Deno.env.get("PUSH_WEBHOOK_SECRET") || Deno.env.get("COURIER_WEBHOOK_SECRET") || "";
+  const serviceKey = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") || "";
+  const bearer = req.headers.get("authorization")?.match(/^Bearer\s+(.+)$/i)?.[1] ?? "";
+  const trusted = (!!internal && req.headers.get("x-internal-secret") === internal) || (!!serviceKey && bearer === serviceKey);
+  let byStaff = false;
+  if (!trusted && bearer) {
+    try {
+      const asUser = createClient(Deno.env.get("SUPABASE_URL") || "", Deno.env.get("SUPABASE_ANON_KEY") || "", {
+        global: { headers: { Authorization: `Bearer ${bearer}` } },
+      });
+      const { data: { user } } = await asUser.auth.getUser();
+      if (user) {
+        const { data: staff } = await asUser.rpc("has_any_role", { _user_id: user.id });
+        byStaff = staff === true;
+      }
+    } catch { /* not signed in */ }
+  }
+  if (!trusted && !byStaff) {
+    return new Response(JSON.stringify({ error: "Unauthorized" }), {
+      status: 401,
+      headers: { ...corsHeaders, "Content-Type": "application/json" },
+    });
+  }
+
   try {
     const body = await req.json().catch(() => ({}));
     const orderId: string | undefined = body?.order_id;
-    const stage: string = body?.stage || "purchase";
+    let stage: string = body?.stage || "purchase";
     if (!orderId) {
       return new Response(JSON.stringify({ error: "order_id required" }), {
         status: 400,
@@ -317,13 +356,29 @@ Deno.serve(async (req) => {
     const { data: order, error: orderErr } = await supabase
       .from("orders")
       .select(
-        "id, order_number, total, subtotal, delivery_charge, customer_name, customer_phone, customer_email, customer_address, ga_client_id, ga_session_id, fbp, fbc, gclid, gbraid, wbraid, client_ip, user_agent, event_source_url, consent_snapshot",
+        "id, order_number, status, total, subtotal, delivery_charge, customer_name, customer_phone, customer_email, customer_address, ga_client_id, ga_session_id, fbp, fbc, gclid, gbraid, wbraid, client_ip, user_agent, event_source_url, consent_snapshot, order_origin",
       )
       .eq("id", orderId)
       .maybeSingle();
     if (orderErr || !order) {
       return new Response(JSON.stringify({ error: "order_not_found" }), {
         status: 404,
+        headers: { ...corsHeaders, "Content-Type": "application/json" },
+      });
+    }
+    if (byStaff) {
+      const own = stageOfStatus(order.status);
+      if (!own) {
+        return new Response(JSON.stringify({ skipped: "no_step_for_status" }), {
+          headers: { ...corsHeaders, "Content-Type": "application/json" },
+        });
+      }
+      stage = own;
+    }
+    // Reseller orders are sold through the reseller's own channels, not the
+    // store's ads — reporting them would skew ad attribution.
+    if (order.order_origin === "reseller" || order.order_origin === "reseller_application_fee") {
+      return new Response(JSON.stringify({ skipped: "reseller_order" }), {
         headers: { ...corsHeaders, "Content-Type": "application/json" },
       });
     }
@@ -372,9 +427,20 @@ Deno.serve(async (req) => {
 
     const results: Record<string, ChannelResult> = {};
 
+    // What was already sent stays sent (a status set twice, a call repeated).
+    const { data: sentRows } = await supabase
+      .from("conversions_sent")
+      .select("channel, stage")
+      .eq("order_id", orderId)
+      .eq("status", "success");
+    const sent = new Set((sentRows || []).map((r: any) => `${r.channel}:${r.stage}`));
+
     // 1. Meta CAPI ------------------------------------------------------------
-    if (adAllowed && s.meta_capi_enabled === "true" && s.facebook_pixel_id && s.meta_capi_access_token) {
-      const eventId = eventIdBase; // matches browser `purchase_${orderNumber}`
+    // A token given is CAPI on (the database keeps meta_capi_enabled with it: migration
+    // 20261230190000); the token alone decides here.
+    if (adAllowed && s.facebook_pixel_id && (s.meta_capi_access_token || "").trim().length >= 50) {
+      const fromWebsite = isWebsiteOrder(order);
+      const events = metaOrderEvents(stage, order); // placed / Purchase on confirm / each status
       const custom_data: any = {
         currency,
         value,
@@ -385,37 +451,42 @@ Deno.serve(async (req) => {
         order_id: order.order_number,
       };
       const nameParts = (order.customer_name || "").trim().split(/\s+/);
-      const { result, payloadForLog } = await sendMetaCapi({
-        pixelId: s.facebook_pixel_id,
-        accessToken: s.meta_capi_access_token,
-        testEventCode: s.meta_test_event_code || undefined,
-        eventName,
-        eventId,
-        eventSourceUrl: order.event_source_url || undefined,
-        raw: {
-          em: order.customer_email || undefined,
-          ph: order.customer_phone || undefined,
-          fn: nameParts[0] || undefined,
-          ln: nameParts.slice(1).join(" ") || undefined,
-        },
-        clientIp: order.client_ip || undefined,
-        userAgent: order.user_agent || undefined,
-        fbp: order.fbp || undefined,
-        fbc: order.fbc || undefined,
-        customData: custom_data,
-      });
-      results.meta = result;
-      await upsertConversion(supabase, {
-        order_id: orderId,
-        channel: "meta",
-        stage,
-        event_id: eventId,
-        event_name: eventName,
-        status: result.ok ? "success" : "failed",
-        request_payload: payloadForLog,
-        response_body: result.body ?? null,
-        error: result.ok ? null : (result.error || "unknown"),
-      });
+      for (const ev of events) {
+        if (sent.has(`meta:${ev.row}`)) continue;
+        const { result, payloadForLog } = await sendMetaCapi({
+          pixelId: s.facebook_pixel_id,
+          accessToken: s.meta_capi_access_token,
+          testEventCode: liveTestCode(s.meta_test_event_code, s["meta_test_event_code@"]),
+          eventName: ev.name,
+          eventId: ev.id,
+          actionSource: fromWebsite ? "website" : "system_generated",
+          eventSourceUrl: fromWebsite ? order.event_source_url || undefined : undefined,
+          raw: {
+            em: order.customer_email || undefined,
+            ph: order.customer_phone || undefined,
+            fn: nameParts[0] || undefined,
+            ln: nameParts.slice(1).join(" ") || undefined,
+          },
+          // the staff's own browser is not the buyer's
+          clientIp: fromWebsite ? order.client_ip || undefined : undefined,
+          userAgent: fromWebsite ? order.user_agent || undefined : undefined,
+          fbp: fromWebsite ? order.fbp || undefined : undefined,
+          fbc: fromWebsite ? order.fbc || undefined : undefined,
+          customData: custom_data,
+        });
+        results[`meta:${ev.name}`] = result;
+        await upsertConversion(supabase, {
+          order_id: orderId,
+          channel: "meta",
+          stage: ev.row,
+          event_id: ev.id,
+          event_name: ev.name,
+          status: result.ok ? "success" : "failed",
+          request_payload: payloadForLog,
+          response_body: result.body ?? null,
+          error: result.ok ? null : (result.error || "unknown"),
+        });
+      }
     }
 
     // 2. GA4 Measurement Protocol --------------------------------------------
@@ -430,7 +501,7 @@ Deno.serve(async (req) => {
       };
       const userData: any = {};
       if (order.customer_email) userData.sha256_email = await sha256Hex(order.customer_email);
-      if (order.customer_phone) userData.sha256_phone_number = await sha256Hex(normPhone(order.customer_phone));
+      if (order.customer_phone && e164(order.customer_phone)) userData.sha256_phone_number = await sha256Hex(e164(order.customer_phone));
 
       const { result, payloadForLog } = await sendGA4({
         measurementId: s.ga4_measurement_id,

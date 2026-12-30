@@ -251,25 +251,25 @@ export default function AdminIntegrations() {
                   <Button size="sm" onClick={async () => {
                     try {
                       await updateSetting.mutateAsync({ key: 'meta_capi_access_token', value: form.meta_capi_access_token });
+                      // CAPI is on whenever a token is saved: no switch (from CORE Shop's engine)
+                      const capiOn = form.meta_capi_access_token.trim().length >= 50 ? 'true' : 'false';
+                      if (form.meta_capi_enabled !== capiOn) {
+                        await updateSetting.mutateAsync({ key: 'meta_capi_enabled', value: capiOn });
+                        setForm(p => ({ ...p, meta_capi_enabled: capiOn }));
+                      }
                       toast.success('CAPI Access Token সেভ হয়েছে');
                     } catch { toast.error('সেভ করতে সমস্যা হয়েছে'); }
                   }}><Save className="h-4 w-4" /></Button>
                 </div>
 
-                <div className="flex items-center justify-between">
-                  <div>
-                    <Label>CAPI চালু/বন্ধ</Label>
-                    <p className="text-xs text-muted-foreground">Server-side Conversion API</p>
-                  </div>
-                  <Switch
-                    checked={form.meta_capi_enabled === 'true'}
-                    onCheckedChange={async (v) => {
-                      const val = v ? 'true' : 'false';
-                      setForm(p => ({ ...p, meta_capi_enabled: val }));
-                      await updateSetting.mutateAsync({ key: 'meta_capi_enabled', value: val });
-                      toast.success('CAPI সেটিং সেভ হয়েছে');
-                    }}
-                  />
+                {/* No switch: CAPI is on whenever a token is saved. */}
+                <div>
+                  <Label>Server-side Conversion API</Label>
+                  <p className={`text-xs ${form.meta_capi_enabled === 'true' ? 'text-green-600' : 'text-muted-foreground'}`}>
+                    {form.meta_capi_enabled === 'true'
+                      ? 'চালু: token দেওয়া আছে। অর্ডার confirm হলে Meta-তে Purchase যায়, প্রতিটা status-ও যায়।'
+                      : 'বন্ধ: CAPI Access Token দিলে নিজে থেকেই চালু হবে।'}
+                  </p>
                 </div>
 
                 <div className="flex gap-2 items-end">
@@ -285,6 +285,7 @@ export default function AdminIntegrations() {
                   }}><Save className="h-4 w-4" /></Button>
                 </div>
                 <p className="text-xs text-muted-foreground">Meta Events Manager → Test Events থেকে Test Event Code পান।</p>
+                <p className="text-xs text-amber-700">Test code সেভ করার পর ২৪ ঘণ্টা চলে, তারপর নিজে থেকে বন্ধ হয়: তখন থেকে অর্ডার আসলভাবে Meta-তে যায় ও বিজ্ঞাপনে গোনা হয়। আবার পরীক্ষা করতে আবার সেভ করুন।</p>
 
                 <div className="border-t border-border pt-4">
                   <h3 className="text-sm font-semibold mb-3">Google Ads Conversion Tracking</h3>

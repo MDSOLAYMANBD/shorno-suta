@@ -3,6 +3,8 @@
 // GDPR: set window.__META_CONSENT = true to allow firing
 
 import { supabase } from '@/integrations/supabase/client';
+import { getFbc, getFbp } from '@/lib/trackingIds';
+import { metaMatchToKeep } from '../../supabase/functions/_shared/metaMatch';
 
 declare global {
   interface Window {
@@ -46,6 +48,28 @@ function queueUntilReady(fn: () => void) {
   }
 }
 
+// A buyer who ordered on this device before: their phone and email, hashed only (never the
+// number itself), so Meta knows them on the next visit too — on the Pixel from its first
+// start (its advanced matching) and on the server's events. Each shop's site keeps its own.
+const MATCH_KEY = 'core_meta_match_v1';
+type KeptMatch = { em?: string; ph?: string; country?: string };
+
+function keptMatch(): KeptMatch {
+  try {
+    const v = JSON.parse(localStorage.getItem(MATCH_KEY) || '{}');
+    return v && typeof v === 'object' ? v : {};
+  } catch {
+    return {};
+  }
+}
+
+function keepMatch(userData?: MetaUserData) {
+  if (!userData?.ph && !userData?.em) return;
+  metaMatchToKeep({ ph: userData.ph, em: userData.em })
+    .then(m => { if (m) localStorage.setItem(MATCH_KEY, JSON.stringify(m)); })
+    .catch(() => {});
+}
+
 export function initMetaPixel(pixelId: string) {
   if (!pixelId || _pixelInitialized) return;
   _pixelId = pixelId;
@@ -67,7 +91,14 @@ export function initMetaPixel(pixelId: string) {
     s?.parentNode?.insertBefore(t, s);
   }
 
-  window.fbq('init', pixelId);
+  const kept = isConsentGiven() ? keptMatch() : {};
+  const advanced = {
+    ...(kept.em ? { em: kept.em } : {}),
+    ...(kept.ph ? { ph: kept.ph, external_id: kept.ph } : {}),
+    ...(kept.country ? { country: kept.country } : {}),
+  };
+  if (Object.keys(advanced).length) window.fbq('init', pixelId, advanced);
+  else window.fbq('init', pixelId);
   _pixelInitialized = true;
 
   if (window.META_DEBUG) {
@@ -94,12 +125,14 @@ interface MetaEventData {
 }
 
 export interface MetaUserData {
-  em?: string; // raw email
-  ph?: string; // raw phone
+  em?: string; // email (raw, or hashed when kept on the device)
+  ph?: string; // phone (raw, or hashed when kept on the device)
   fn?: string; // raw first name
   ln?: string; // raw last name
+  country?: string; // hashed, from a kept buyer
+  fbp?: string;
+  fbc?: string;
   client_user_agent?: string;
-  client_ip?: string;
 }
 
 /**
@@ -135,10 +168,17 @@ export function trackMetaEvent(
     }
   }
 
-  // Server-side CAPI
+  // Server-side CAPI: the Pixel's own browser ids go too, and a returning buyer's kept
+  // details when this event has none (the server formats and hashes: _shared/metaMatch.ts).
   if (_capiEnabled) {
+    const kept = userData?.ph || userData?.em ? {} : keptMatch();
     const enrichedUserData: MetaUserData = {
+      ...(kept.ph ? { ph: kept.ph } : {}),
+      ...(kept.em ? { em: kept.em } : {}),
+      ...(kept.country ? { country: kept.country } : {}),
       ...userData,
+      fbp: getFbp(),
+      fbc: getFbc(),
       client_user_agent: userData?.client_user_agent || navigator.userAgent,
     };
 
@@ -214,8 +254,8 @@ export function trackMetaAddPaymentInfo(value: number, userData?: MetaUserData) 
 }
 
 /**
- * Track Meta Purchase with deterministic event_id for Pixel↔CAPI dedup.
- * event_id = "purchase_{orderId}" — same on both Pixel and CAPI.
+ * A placed order. With CAPI: the Pixel's "OrderPlaced" (event id placed_{order number}),
+ * Purchase comes from the server on confirm. Pixel only: Purchase (purchase_{order number}).
  */
 export function trackMetaPurchase(
   orderId: string,
@@ -223,13 +263,30 @@ export function trackMetaPurchase(
   value: number,
   userData?: MetaUserData,
 ) {
-  const deterministicEventId = `purchase_${orderId}`;
-  trackMetaEvent('Purchase', {
+  if (!isConsentGiven()) return;
+  if (!_settingsReady) {
+    queueUntilReady(() => trackMetaPurchase(orderId, items, value, userData));
+    return;
+  }
+  keepMatch(userData);
+  const data = {
     content_ids: items.map(i => i.id || i.product_id),
     contents: items.map(i => ({ id: i.id || i.product_id, quantity: i.quantity || i.qty || 1, item_price: i.price })),
     content_type: 'product',
     currency: 'BDT',
     value,
     num_items: items.length,
-  }, userData, deterministicEventId);
+  };
+  if (_capiEnabled) {
+    // A shop with CAPI counts the sale when it confirms the order: the server sends Purchase
+    // then (track-conversion). Now the Pixel tells only of the placed order, under the
+    // server's own event id, so Meta keeps one.
+    if (_pixelInitialized && window.fbq) {
+      window.fbq('trackCustom', 'OrderPlaced', data, { eventID: `placed_${orderId}` });
+      if (window.META_DEBUG) console.log('%c[Meta Pixel] OrderPlaced', 'color: #1877F2; font-weight: bold;', { orderId });
+    }
+    return;
+  }
+  // Pixel only (no CAPI token): the order is counted as it is placed, as before.
+  trackMetaEvent('Purchase', data, userData, `purchase_${orderId}`);
 }

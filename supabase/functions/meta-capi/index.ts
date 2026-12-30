@@ -1,4 +1,5 @@
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
+import { liveTestCode, metaUserData } from "../_shared/metaMatch.ts";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -6,9 +7,11 @@ const corsHeaders = {
     "authorization, x-client-info, apikey, content-type, x-supabase-client-platform, x-supabase-client-platform-version, x-supabase-client-runtime, x-supabase-client-runtime-version",
 };
 
-// Rate limiting
+// Rate limiting, against a flood, not a shopper: one visitor sends a few events a page
+// (product seen, cart, checkout), and on mobile data many people share one IP address,
+// so a low cap dropped real shoppers' events just when ads brought more of them.
 const rateLimitMap = new Map<string, { count: number; resetAt: number }>();
-const RATE_LIMIT_MAX = 15;
+const RATE_LIMIT_MAX = 600;
 const RATE_LIMIT_WINDOW_MS = 60 * 60 * 1000; // 1 hour
 
 function isRateLimited(ip: string): boolean {
@@ -33,14 +36,9 @@ function getClientIp(req: Request): string {
     req.headers.get("cf-connecting-ip") || "unknown";
 }
 
-async function sha256(str: string): Promise<string> {
-  if (!str) return "";
-  const encoded = new TextEncoder().encode(str.trim().toLowerCase());
-  const hashBuffer = await crypto.subtle.digest("SHA-256", encoded);
-  return Array.from(new Uint8Array(hashBuffer))
-    .map((b) => b.toString(16).padStart(2, "0"))
-    .join("");
-}
+// A browser-sent string, or nothing (a cap on its length).
+const str = (v: unknown, n: number): string | undefined =>
+  typeof v === "string" && v.trim() ? v.trim().slice(0, n) : undefined;
 
 Deno.serve(async (req) => {
   if (req.method === "OPTIONS") {
@@ -86,7 +84,7 @@ Deno.serve(async (req) => {
 
     const { data: settingsRows } = await supabase
       .from("store_settings")
-      .select("key, value")
+      .select("key, value, updated_at")
       .in("key", [
         "facebook_pixel_id",
         "meta_capi_access_token",
@@ -95,13 +93,16 @@ Deno.serve(async (req) => {
       ]);
 
     const settings: Record<string, string> = {};
+    let testCodeSavedAt = "";
     settingsRows?.forEach((r: any) => {
       settings[r.key] = r.value;
+      if (r.key === "meta_test_event_code") testCodeSavedAt = r.updated_at ?? "";
     });
 
     const pixelId = settings.facebook_pixel_id;
     const accessToken = settings.meta_capi_access_token;
-    const testEventCode = settings.meta_test_event_code;
+    // a test code works for a day, then events count for ads again
+    const testEventCode = liveTestCode(settings.meta_test_event_code, testCodeSavedAt);
 
     if (!pixelId || !accessToken) {
       return new Response(
@@ -110,27 +111,20 @@ Deno.serve(async (req) => {
       );
     }
 
-    // Build hashed user data — prefer client-sent values, fallback to request headers
-    const hashedUserData: Record<string, any> = {
-      client_user_agent:
-        user_data.client_user_agent ||
-        req.headers.get("user-agent") ||
-        "",
-      client_ip_address:
-        user_data.client_ip ||
-        req.headers.get("x-forwarded-for")?.split(",")[0]?.trim() ||
-        "",
-    };
-
-    // Hash PII fields
-    if (user_data.em) hashedUserData.em = [await sha256(user_data.em)];
-    if (user_data.ph) {
-      // Normalize phone: remove +, spaces, dashes before hashing
-      const normalizedPhone = user_data.ph.replace(/[\s\-\+]/g, "");
-      hashedUserData.ph = [await sha256(normalizedPhone)];
-    }
-    if (user_data.fn) hashedUserData.fn = [await sha256(user_data.fn)];
-    if (user_data.ln) hashedUserData.ln = [await sha256(user_data.ln)];
+    // The buyer's details, formatted and hashed as the order's own event does
+    // (_shared/metaMatch.ts); the IP and browser are the request's own.
+    const hashedUserData = await metaUserData({
+      em: str(user_data.em, 256),
+      ph: str(user_data.ph, 64),
+      fn: str(user_data.fn, 128),
+      ln: str(user_data.ln, 128),
+      external_id: str(user_data.external_id, 128),
+      country: str(user_data.country, 64),
+      fbp: str(user_data.fbp, 256),
+      fbc: str(user_data.fbc, 256),
+      client_ip: clientIp !== "unknown" ? clientIp : undefined,
+      client_user_agent: str(user_data.client_user_agent, 512) || req.headers.get("user-agent") || undefined,
+    });
 
     const eventPayload: any = {
       event_name,
