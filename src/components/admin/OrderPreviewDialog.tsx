@@ -34,6 +34,7 @@ import { useAdminProductPicker, useAdminCategoryOptions } from '@/hooks/useAdmin
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { useShippingCharges } from '@/hooks/useShippingCharges';
 import { FUNCTIONS_URL, SUPABASE_PUBLISHABLE_KEY } from '@/integrations/supabase/config';
+import { fireConversionStage } from '@/lib/conversionStage';
 
 interface OrderPreviewDialogProps {
   order: any;
@@ -726,6 +727,8 @@ export default function OrderPreviewDialog({ order, open, onOpenChange }: OrderP
 
       } as any).eq('id', order.id);
       if (error) throw error;
+      // Tell Meta/GA4/Google Ads whether this order turned out to be a real sale
+      if (statusChanged) fireConversionStage(order.id, form.status);
 
       // Log changes
       const staffName = await getStaffName();

@@ -37,6 +37,7 @@ import { ensureOfficeSellSaleEntry, deleteOfficeSellSaleEntry } from '@/lib/offi
 import { logAccActivity } from '@/hooks/useAccActivityLog';
 import { getColorPrimaryImage } from '@/lib/productVariants';
 import { FUNCTIONS_URL } from '@/integrations/supabase/config';
+import { fireConversionStage } from '@/lib/conversionStage';
 import { OrderQtyBadge } from '@/components/admin/OrderQtyBadge';
 import { useSupplierProducts } from '@/components/admin/products/SupplierNote';
 
@@ -67,21 +68,6 @@ const statuses = ['pending', 'confirmed', 'scheduled', 'hold', 'in_review', 'shi
 // "confirmed" tells the ad platforms this is a real sale, "cancelled"/
 // "delivery_failed" signals it wasn't — helps Smart Bidding & Meta's algorithm
 // stop optimizing toward customers who never actually pay.
-const CONVERSION_STAGE_MAP: Record<string, string> = {
-  confirmed: 'confirmed',
-  shipped: 'shipped',
-  delivered: 'delivered',
-  office_sell: 'delivered',
-  cancelled: 'cancelled',
-  delivery_failed: 'cancelled',
-  paid_return: 'returned',
-};
-
-function fireConversionStage(orderId: string, status: string) {
-  const stage = CONVERSION_STAGE_MAP[status];
-  if (!stage) return;
-  supabase.functions.invoke('track-conversion', { body: { order_id: orderId, stage } }).catch(() => {});
-}
 
 const origins = ['all', 'website', 'manual', 'call', 'facebook', 'messenger', 'whatsapp', 'google', 'tiktok', 'instagram', 'imo'] as const;
 const paymentStatuses = ['unpaid', 'paid', 'partial'] as const;
